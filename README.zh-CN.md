@@ -6,7 +6,7 @@
 
 - **API Key 账号**：声明式登录表单。Key 只存入账号的加密 `secret`，且只会发送到 `https://maas-api.antdigital.com`。
 - **OpenAI 兼容对话**：请求体原样转发到 `POST /v1/chat/completions`，SSE 帧原样回传（流式与非流式）。`provider`、`models` 等平台扩展参数随请求体自然透传。
-- **在线模型目录**：主源为 Anthropic 兼容的 `GET /v1/models`（含展示名、输入 Token 上限，游标分页），回落 OpenAI 兼容的 `GET /compatible-mode/v1/models`。两者都带 `withPrice=true`；阶梯定价只作上游元数据保留，**不冒充网关定价**。图像、视频、语音、向量与重排序模型按 ID 剔除。
+- **在线模型目录**：主源为 Anthropic 兼容的 `GET /v1/models`（含展示名、输入 Token 上限，游标分页），回落 OpenAI 兼容的 `GET /compatible-mode/v1/models`。两者都带 `withPrice=true`；阶梯定价只作上游元数据保留，**不冒充网关定价**。图像、视频、语音、向量与重排序模型按 ID 剔除；ID 不含已知关键词的文生图模型（如 `wan2.6-t2i`）另按计价码 `GENERATED_COUNT`（按张数计价）剔除——上游 `capabilities` 恒为 `null`，这是接口里唯一可靠的模态信号。
 - **错误分类**：同时解析 OpenAI 与 Anthropic 两种错误体，401/403 → 需重新登录，429 → 限流，5xx → 可重试的瞬态错误。
 - **不提供额度读数**：DTMaaS 没有用 API Key 查询 Credits 的接口，插件如实不提供，也**不会把余额当作 0**。
 - **不实现**签到、活动领取、生图、凭据续期或可执行网页；不使用 WASI、本机进程或宿主文件系统。

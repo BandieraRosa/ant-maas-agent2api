@@ -19,6 +19,7 @@ const NON_CHAT: &[&str] = &[
     "image",
     "video",
     "t2v",
+    "t2i",
     "i2v",
     "r2v",
     "tts",
@@ -36,6 +37,18 @@ pub fn is_chat_model(id: &str) -> bool {
     !NON_CHAT.iter().any(|token| lower.contains(token))
 }
 
+/// 按张数计价的模型（`priceInfo.prices[].price[].priceCode` 含 `GENERATED_COUNT`）是文生图，
+/// 不是对话模型。上游 `capabilities` 恒为 `null`，没有模态字段，这是接口里唯一可靠的模态信号。
+pub fn is_count_priced(item: &Value) -> bool {
+    item["priceInfo"]["prices"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|stage| stage["price"].as_array())
+        .flatten()
+        .any(|price| price["priceCode"].as_str() == Some("GENERATED_COUNT"))
+}
+
 pub fn supports_images(id: &str) -> bool {
     let lower = id.to_ascii_lowercase();
     ["vl", "vision", "omni"]
@@ -46,7 +59,7 @@ pub fn supports_images(id: &str) -> bool {
 /// 单个上游模型对象 → 网关目录项。`display` 为真时用 Anthropic 兼容的 `display_name` 作展示名。
 pub fn map_model(item: &Value, source: &str, display: bool) -> Option<Value> {
     let id = item["id"].as_str()?.trim();
-    if id.is_empty() || !is_chat_model(id) {
+    if id.is_empty() || !is_chat_model(id) || is_count_priced(item) {
         return None;
     }
     let name = if display {
@@ -216,6 +229,23 @@ pub fn refresh() -> Result<Value> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn drops_count_priced_image_models() {
+        // 真实用例：wan2.6-t2i 是文生图（公开目录 typeList = IMAGE_GENERATE，按张数计价）。
+        assert!(!is_chat_model("wan2.6-t2i"));
+        // 计价码判据独立生效：ID 不含任何关键词时，按张数计价仍应被剔除。
+        let count_priced = json!({ "id": "wan2.6-zzz", "priceInfo": { "prices": [ { "stage": null, "price": [ { "priceCode": "GENERATED_COUNT", "priceValue": "0.025000" } ] } ] } });
+        assert!(is_chat_model("wan2.6-zzz"));
+        assert!(is_count_priced(&count_priced));
+        assert!(map_model(&count_priced, "anthropic", true).is_none());
+        // 文本模型按 INPUT/OUTPUT 计价，不能被误删（含缓存写入类计价码）。
+        let chat = json!({ "id": "deepseek-v4.1-flash-1214", "priceInfo": { "prices": [ { "stage": "闲时", "price": [ { "priceCode": "INPUT", "priceValue": "1.00" }, { "priceCode": "OUTPUT", "priceValue": "2.00" }, { "priceCode": "CACHE_WRITE_5MIN", "priceValue": "0.10" } ] } ] } });
+        assert!(!is_count_priced(&chat));
+        assert!(map_model(&chat, "anthropic", true).is_some());
+        // 缺 priceInfo（回落端点未带定价）时不做判断，交回 ID 规则。
+        assert!(!is_count_priced(&json!({ "id": "glm-5.4" })));
+    }
 
     #[test]
     fn filters_non_chat_models_by_id() {
