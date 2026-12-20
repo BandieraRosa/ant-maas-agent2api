@@ -1,0 +1,14 @@
+{
+  "id": "ant-maas-agent2api",
+  "name": "蚂蚁数科 MaaS",
+  "description": "接入蚂蚁数科大模型服务平台（DTMaaS）的 OpenAI 兼容 API：MaaS API Key 对话透传与在线模型目录（含阶梯定价元数据）。平台没有用 API Key 查询 Credits 的接口，本插件不提供额度读数。",
+  "version": "0.1.0",
+  "protocol": 1,
+  "provider_category": "agent",
+  "providers": [
+    { "id": "ant-maas", "label": "蚂蚁数科 MaaS", "order": 1, "default_enabled": true }
+  ],
+  "entry": { "wasm32-unknown-unknown": "ant_maas.wasm" },
+  "icons": "assets",
+  "homepage": "https://github.com/BandieraRosa/ant-maas-agent2api"
+}
