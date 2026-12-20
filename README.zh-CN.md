@@ -31,7 +31,7 @@ BandieraRosa/ant-maas-agent2api
 ## 能力与限制
 
 - 工具调用、思考与图片输入取决于所选上游模型；Anthropic / Responses 协议的请求会先由网关归一成 Chat Completions 再交给插件转发。
-- `wasm.json` 保持 `"verified": false`：安装包可以安装、加载并通过宿主冒烟，但尚未用真实账号完成全链路验收。
+- `wasm.json` 保持 `"verified": false`：安装包已用真实账号在隔离网关上完成单模型（`deepseek-v4.1-flash-1214`）全链路验收 —— 安装、Key 校验、目录刷新，以及 OpenAI / Anthropic / Responses 三种协议的对话。尚未验证：其余模型、套餐 Credits 耗尽时的错误形态、限流响应头。
 - 本插件是独立社区插件，与蚂蚁数科、Agent2API 官方均无关联，未使用官方签名密钥。
 
 ## 从源码构建

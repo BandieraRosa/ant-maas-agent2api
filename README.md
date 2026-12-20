@@ -31,7 +31,7 @@ Never commit API Keys to this repository, issues or logs.
 ## Capabilities and limits
 
 - Tool calling, reasoning and image input depend on the selected upstream model; the gateway normalises Anthropic / Responses requests to Chat Completions before the plugin forwards them.
-- `wasm.json` keeps `"verified": false`: the package installs, loads and passes host smoke checks, but has not yet been validated end to end with a real account.
+- `wasm.json` keeps `"verified": false`: the package has been validated end to end with a real account on one model (`deepseek-v4.1-flash-1214`) through an isolated gateway — install, key check, catalog refresh and chat over the OpenAI, Anthropic and Responses protocols. Not yet verified: the other models, the error shape when plan Credits run out, and rate-limit response headers.
 - This is an independent community plugin, not affiliated with Ant Digital Technologies or Agent2API, and is not signed with any official key.
 
 ## Build from source
