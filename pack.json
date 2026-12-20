@@ -1,8 +1,8 @@
 {
   "id": "ant-maas-agent2api",
   "name": "蚂蚁数科 MaaS",
-  "description": "接入蚂蚁数科大模型服务平台（DTMaaS）的 OpenAI 兼容 API：MaaS API Key 对话透传与在线模型目录（含阶梯定价元数据）。平台没有用 API Key 查询 Credits 的接口，本插件不提供额度读数。",
-  "version": "0.1.0",
+  "description": "接入蚂蚁数科大模型服务平台（DTMaaS）的 OpenAI 兼容 API：MaaS API Key 对话透传与在线模型目录（含阶梯定价元数据）；可选填写控制台 Cookie 以查询 Credits 额度（控制台登录态接口）。",
+  "version": "0.2.0",
   "protocol": 1,
   "provider_category": "agent",
   "providers": [

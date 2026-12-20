@@ -27,6 +27,18 @@ pub fn tail(text: &str, count: usize) -> String {
         .collect()
 }
 
+/// 数字：JSON 数值或数值字符串；只认有限、非负、量级正常的读数。
+pub fn number(value: &Value) -> Option<f64> {
+    value
+        .as_f64()
+        .or_else(|| {
+            value
+                .as_str()
+                .and_then(|raw| raw.trim().parse::<f64>().ok())
+        })
+        .filter(|value| value.is_finite() && *value >= 0.0 && *value <= 1e15)
+}
+
 fn detail(body: &Value) -> String {
     for candidate in [
         &body["error"]["message"],
@@ -34,6 +46,7 @@ fn detail(body: &Value) -> String {
         &body["msg"],
         &body["error"],
         &body["error_desc"],
+        &body["errorMsg"],
     ] {
         if let Some(text) = candidate
             .as_str()

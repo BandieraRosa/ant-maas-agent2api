@@ -15,7 +15,7 @@ dependencies = [
 
 [[package]]
 name = "ant-maas-agent2api"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "agent2api-wasm-sdk",
  "serde_json",

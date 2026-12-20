@@ -1,14 +1,17 @@
-//! 蚂蚁数科 MaaS（DTMaaS）独立 WASM 插件：MaaS API Key 对话透传 + 在线模型目录。
+//! 蚂蚁数科 MaaS（DTMaaS）独立 WASM 插件：MaaS API Key 对话透传 + 在线模型目录
+//! + 可选的控制台 Cookie 额度查询（Credits）。
 //!
-//! 平台没有用 API Key 查询 Credits 的接口，所以本插件不提供额度读数（也不补零）。
-//! 凭据只有一份：MaaS API Key（Bearer），只发给 maas-api.antdigital.com。
+//! 平台没有用 API Key 查询 Credits 的接口，额度只能从控制台登录态读取；
+//! 因此 Cookie 是可选的：没有 Cookie 时对话照常，只是没有额度读数（也不补零）。
 
 mod account;
 mod chat;
+mod console;
 mod models;
+mod usage;
 mod util;
 
-use agent2api_wasm_sdk::{self as sdk, json, Error, Result, Value};
+use agent2api_wasm_sdk::{self as sdk, json, Result, Value};
 
 pub const PROVIDER_ID: &str = "ant-maas";
 pub const API_BASE: &str = "https://maas-api.antdigital.com/v1";
@@ -21,7 +24,7 @@ fn metadata() -> Value {
         "id": PROVIDER_ID, "label": "蚂蚁数科 MaaS", "order": 1,
         "capabilities": {
             "chat": true, "stateful": false, "refresh": false, "model_refresh": true,
-            "usage": false, "checkin": false, "claims": false, "web_login": false,
+            "usage": true, "checkin": false, "claims": false, "web_login": false,
             "sse_model_rewrite": false, "sse_strip_newline_chunks": false,
             "anonymous_default_session": false, "system_proxy_when_unset": false,
             "refresh_uses_account": true, "supports_default_model": false, "env_credentials": false
@@ -29,9 +32,13 @@ fn metadata() -> Value {
         "login_methods": [{
             "kind": "token", "label": "粘贴 MaaS API Key",
             "placeholder": "DTMaaS 控制台「API Key」页面复制的 Key",
-            "extra_fields": []
+            "extra_fields": [{
+                "key": "cookie", "type": "text",
+                "label": "控制台 Cookie（可选，用于查询 Credits 额度）",
+                "secret": true, "optional": true
+            }]
         }],
-        "account_features": { "identifier": ["id"], "long_lived": true, "usage": false },
+        "account_features": { "identifier": ["id"], "long_lived": true, "usage": true },
         "default_models": []
     });
     attach(
@@ -61,12 +68,8 @@ fn handle(method: &str, params: Value) -> Result<Value> {
         "token.expiring" => Ok(json!(false)),
         "models.list" => models::cached(),
         "models.refresh" => models::refresh(),
-        // 平台没有用 API Key 查 Credits 的接口：如实说明，不补零。
-        "usage.query" => Err(Error::http(
-            400,
-            "蚂蚁数科 MaaS 没有用 API Key 查询 Credits 的接口，本插件不提供额度读数",
-        )
-        .with_code("unsupported")),
+        // 额度走可选的控制台 Cookie（Credits）；没有 Cookie 时如实说明，不补零。
+        "usage.query" => usage::query(),
         "conversation" => {
             chat::forward(&params)?;
             Ok(Value::Null)

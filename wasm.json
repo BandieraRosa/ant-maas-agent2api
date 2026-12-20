@@ -14,7 +14,8 @@
     "errors.v1"
   ],
   "origins": [
-    "https://maas-api.antdigital.com"
+    "https://maas-api.antdigital.com",
+    "https://maas.antdigital.com"
   ],
   "memory_mib": 128,
   "concurrency": 8

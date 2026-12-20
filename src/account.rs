@@ -1,11 +1,12 @@
-//! 账号：只有一份凭据 —— MaaS API Key，存在 secret 里；公开视图只带尾号。
+//! 账号：MaaS API Key（对话，必填）+ 控制台 Cookie（额度，可选），都只存在 secret 里；公开视图只带尾号。
 
 use agent2api_wasm_sdk::{self as sdk, http, json, Error, Result, Value};
 use sha2::{Digest, Sha256};
 
-use crate::{util, API_BASE};
+use crate::{console, util, API_BASE};
 
 const KEY_FIELDS: &[&str] = &["apiKey", "api_key", "key"];
+const COOKIE_FIELDS: &[&str] = &["cookie", "webCookie"];
 const TRIM: [char; 5] = ['"', '\'', ',', ';', '\u{0060}'];
 
 /// 表单值可能出现在几种信封里：宿主的手工表单在 source.payload，账号编辑 / 导入在 secret，
@@ -38,6 +39,10 @@ pub fn form(params: &Value, keys: &[&str]) -> String {
     String::new()
 }
 
+pub fn cookie(secret: &Value) -> String {
+    util::text(secret, COOKIE_FIELDS)
+}
+
 pub fn api_key(secret: &Value) -> Result<String> {
     let key = util::text(secret, KEY_FIELDS);
     if key.is_empty() {
@@ -59,6 +64,7 @@ pub fn identity(secret: &Value) -> Result<String> {
 
 pub fn view(secret: &Value) -> Value {
     let key = util::text(secret, KEY_FIELDS);
+    let cookie = cookie(secret);
     let mut name = util::text(secret, &["name"]);
     if name.is_empty() {
         name = if key.is_empty() {
@@ -71,6 +77,7 @@ pub fn view(secret: &Value) -> Value {
         "name": name,
         "tokenTail": util::tail(&key, 4),
         "hasApiKey": !key.is_empty(),
+        "hasCookie": !cookie.is_empty(),
         "longLived": true,
         "canRefresh": false,
         "available": !key.is_empty(),
@@ -117,17 +124,38 @@ pub fn normalize(params: &Value) -> Result<Value> {
         Err(_) => {}
     }
 
+    let cookie = clean_cookie(&form(params, COOKIE_FIELDS))?;
+    if !cookie.is_empty() {
+        // 尽力校验：只有控制台明确拒绝才判定 Cookie 失效；网络失败不拦着添加。
+        match console::user_info(&cookie) {
+            Ok(_) => {}
+            Err(ref error) if console::is_expired(error) => {
+                return Err(Error::http(
+                    401,
+                    "蚂蚁数科 MaaS 控制台 Cookie 已失效，请重新登录 maas.antdigital.com 后复制",
+                )
+                .with_code("login_required"))
+            }
+            Err(ref error) if util::host_failure(error) => return Err(error.clone()),
+            Err(_) => {}
+        }
+    }
+
     let explicit = util::text(params, &["name"]);
     let name = if !explicit.is_empty() {
         explicit
     } else {
         format!("蚂蚁数科 MaaS {}", util::tail(&key, 4))
     };
-    if name.chars().count() > 100 || name.chars().any(char::is_control) || name.contains(&key) {
+    if name.chars().count() > 100
+        || name.chars().any(char::is_control)
+        || name.contains(&key)
+        || (!cookie.is_empty() && name.contains(&cookie))
+    {
         return Err(Error::http(400, "账号备注过长、包含控制字符或凭据本体"));
     }
 
-    let secret = json!({ "apiKey": key, "name": name });
+    let secret = json!({ "apiKey": key, "cookie": cookie, "name": name });
     Ok(
         json!({ "identity": identity(&secret)?, "secret": secret, "public": view(&secret), "desktop": false }),
     )
@@ -156,28 +184,58 @@ pub fn ensure() -> Result<String> {
 }
 
 pub fn methods(locale: &str) -> Value {
-    let (label, key_label, instructions) = match locale {
+    let (label, key_label, cookie_label, instructions) = match locale {
         "en" => (
             "Paste MaaS API Key",
             "MaaS API Key",
-            "Copy the API Key from the DTMaaS console (API Key page). A Token Plan for Agent key spends plan Credits; a pay-as-you-go key is billed per usage. The plugin cannot show Credits.",
+            "Console Cookie (optional, for Credits quota)",
+            "Copy the API Key from the DTMaaS console (API Key page). To show Credits quota, sign in to maas.antdigital.com in a browser and paste the Cookie header of a request to that site.",
         ),
         "zh-Hant" => (
             "貼上 MaaS API Key",
             "MaaS API Key",
-            "從 DTMaaS 控制台「API Key」頁複製 Key。Token Plan for Agent 類型的 Key 扣減套餐 Credits；按量付費類型的 Key 直接計費。外掛無法顯示 Credits 餘額。",
+            "控制台 Cookie（可選，用於查詢 Credits 額度）",
+            "從 DTMaaS 控制台「API Key」頁複製 Key。要顯示 Credits 額度，請先在瀏覽器登入 maas.antdigital.com，再把請求頭裡 Cookie: 後面的整行貼進來。",
         ),
         _ => (
             "粘贴 MaaS API Key",
             "MaaS API Key",
-            "从 DTMaaS 控制台「API Key」页面复制 Key。Token Plan for Agent 类型的 Key 扣减套餐 Credits；按量付费类型的 Key 直接计费。插件无法显示 Credits 余额。",
+            "控制台 Cookie（可选，用于查询 Credits 额度）",
+            "从 DTMaaS 控制台「API Key」页面复制 Key。要显示 Credits 额度，请先在浏览器登录 maas.antdigital.com，再把请求头里 Cookie: 后面的整行贴进来。",
         ),
     };
     json!({ "methods": [{
         "methodIndex": 0, "type": "api", "label": label,
-        "prompts": [{ "key": "apiKey", "type": "text", "label": key_label, "secret": true }],
+        "prompts": [
+            { "key": "apiKey", "type": "text", "label": key_label, "secret": true },
+            { "key": "cookie", "type": "text", "label": cookie_label, "secret": true, "optional": true }
+        ],
         "instructions": instructions
     }] })
+}
+
+fn clean_cookie(raw: &str) -> Result<String> {
+    let mut text = raw.trim().trim_start_matches('\u{feff}').trim();
+    for prefix in ["Cookie:", "cookie:"] {
+        if let Some(rest) = text.strip_prefix(prefix) {
+            text = rest.trim();
+        }
+    }
+    let joined: String = text
+        .chars()
+        .filter(|ch| !matches!(ch, '\r' | '\n'))
+        .collect();
+    let text = joined.trim().to_string();
+    if text.is_empty() {
+        return Ok(String::new());
+    }
+    if text.len() > 32 * 1024 || text.chars().any(char::is_control) || !text.contains('=') {
+        return Err(Error::http(
+            400,
+            "控制台 Cookie 格式无效：请在浏览器开发者工具里复制请求头中 Cookie: 后面的整行内容",
+        ));
+    }
+    Ok(text)
 }
 
 #[cfg(test)]
@@ -221,6 +279,25 @@ mod tests {
         let view = view(&json!({ "apiKey": "sk-abcdefghijklmnop" }));
         assert_eq!(view["tokenTail"], "mnop");
         assert_eq!(view["hasApiKey"], true);
+        assert_eq!(view["hasCookie"], false);
         assert!(!view.to_string().contains("sk-abcdefghijkl"));
+    }
+
+    #[test]
+    fn view_reports_cookie_presence_without_value() {
+        let view = view(
+            &json!({ "apiKey": "sk-abcdefghijklmnop", "cookie": "ALIPAYJSESSIONID=secret-cookie-value" }),
+        );
+        assert_eq!(view["hasCookie"], true);
+        assert!(!view.to_string().contains("secret-cookie-value"));
+    }
+
+    #[test]
+    fn clean_cookie_strips_prefix_and_newlines() {
+        assert_eq!(clean_cookie("Cookie: a=1; b=2").unwrap(), "a=1; b=2");
+        assert_eq!(clean_cookie("a=1;\nb=2\r\n").unwrap(), "a=1;b=2");
+        assert_eq!(clean_cookie("   ").unwrap(), "");
+        assert!(clean_cookie("no-equals-sign").is_err());
+        assert!(clean_cookie("a=1\u{0007}").is_err());
     }
 }
