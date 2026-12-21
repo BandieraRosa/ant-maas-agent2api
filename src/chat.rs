@@ -1,13 +1,168 @@
 //! 对话：请求体原样透传给蚂蚁数科 MaaS 的 OpenAI 兼容端点，SSE 帧原样回传，不改写、不聚合。
 //! 首帧之前先看一眼：上游用 HTTP 200 包了一个 error 帧时，交给宿主去分类和换号，
 //! 而不是先回 200 再在流里报错。
+//! 少数上游模型（如 ling-3.2-air、minimax-m3、minimax-m2.7）在给出 finish_reason 与 usage 后
+//! 省略末尾的 `data: [DONE]`；仅在已见到 finish_reason、无错误帧且确实缺 `[DONE]` 时补发终态帧，
+//! 对真正中断或带错误帧的流绝不伪造成功终态。
 
 use agent2api_wasm_sdk::{self as sdk, http, json, Error, Result, Value};
 
 use crate::{account, util, API_BASE};
 
 const MAX_FIRST_EVENT: usize = 1024 * 1024;
+const MAX_EVENT_BYTES: usize = 1024 * 1024;
 const MAX_JSON: usize = 64 * 1024 * 1024;
+
+/// 只读 SSE 状态嗅探器：跨分片跟踪 `finish_reason`、`[DONE]`、错误帧与尾部换行数（内存有界）。
+#[derive(Default)]
+struct SseTracker {
+    line: Vec<u8>,
+    data: Vec<u8>,
+    line_bytes: usize,
+    event_bytes: usize,
+    skipping_event: bool,
+    skip_lf: bool,
+    first_line_seen: bool,
+    tail_newlines: u8,
+    saw_finish: bool,
+    saw_done: bool,
+    saw_error: bool,
+}
+
+impl SseTracker {
+    fn feed(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            if self.skip_lf {
+                self.skip_lf = false;
+                if byte == b'\n' {
+                    continue;
+                }
+            }
+            if byte == b'\r' || byte == b'\n' {
+                self.tail_newlines = self.tail_newlines.saturating_add(1).min(2);
+                self.consume_line();
+                self.skip_lf = byte == b'\r';
+            } else {
+                self.tail_newlines = 0;
+                self.line_bytes = self.line_bytes.saturating_add(1);
+                self.event_bytes = self.event_bytes.saturating_add(1);
+                if self.event_bytes > MAX_EVENT_BYTES {
+                    self.line.clear();
+                    self.data.clear();
+                    self.skipping_event = true;
+                }
+                if !self.skipping_event {
+                    self.line.push(byte);
+                }
+            }
+        }
+    }
+
+    fn consume_line(&mut self) {
+        if self.line_bytes > 0 {
+            self.event_bytes = self.event_bytes.saturating_add(1);
+            if self.event_bytes > MAX_EVENT_BYTES {
+                self.line.clear();
+                self.data.clear();
+                self.skipping_event = true;
+            }
+        }
+        if self.line_bytes == 0 {
+            if !self.skipping_event {
+                self.consume_data();
+            }
+            self.data.clear();
+            self.event_bytes = 0;
+            self.skipping_event = false;
+        } else if !self.skipping_event {
+            let line = if !self.first_line_seen {
+                self.line.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&self.line)
+            } else {
+                &self.line
+            };
+            if let Some(event) = line.strip_prefix(b"event:") {
+                if event.trim_ascii().eq_ignore_ascii_case(b"error") {
+                    self.saw_error = true;
+                }
+            } else if let Some(payload) = line.strip_prefix(b"data:") {
+                let payload = payload.strip_prefix(b" ").unwrap_or(payload);
+                self.data.extend_from_slice(payload);
+                self.data.push(b'\n');
+            }
+        }
+        self.first_line_seen = true;
+        self.line.clear();
+        self.line_bytes = 0;
+    }
+
+    fn consume_data(&mut self) {
+        let Ok(text) = std::str::from_utf8(&self.data) else {
+            return;
+        };
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if trimmed == "[DONE]" {
+            self.saw_done = true;
+            return;
+        }
+        let has_finish = self
+            .data
+            .windows(b"finish_reason".len())
+            .any(|window| window == b"finish_reason");
+        let has_error = self
+            .data
+            .windows(b"error".len())
+            .any(|window| window == b"error");
+        if !has_finish && !has_error {
+            return;
+        }
+        let Ok(chunk) = serde_json::from_slice::<Value>(&self.data) else {
+            return;
+        };
+        if chunk.get("error").is_some_and(|error| !error.is_null())
+            || chunk["type"].as_str() == Some("error")
+        {
+            self.saw_error = true;
+        }
+        if chunk["choices"].as_array().is_some_and(|choices| {
+            choices.iter().any(|choice| {
+                choice["finish_reason"]
+                    .as_str()
+                    .is_some_and(|reason| !reason.is_empty())
+            })
+        }) {
+            self.saw_finish = true;
+        }
+    }
+
+    fn finish(&mut self) {
+        if self.line_bytes > 0 {
+            self.consume_line();
+        }
+        if !self.skipping_event {
+            self.consume_data();
+        }
+        self.line.clear();
+        self.data.clear();
+        self.line_bytes = 0;
+        self.event_bytes = 0;
+        self.skipping_event = false;
+        self.skip_lf = false;
+    }
+
+    fn synthetic_done(&self) -> Option<&'static [u8]> {
+        if !(self.saw_finish && !self.saw_done && !self.saw_error) {
+            return None;
+        }
+        Some(match self.tail_newlines {
+            0 => b"\n\ndata: [DONE]\n\n",
+            1 => b"\ndata: [DONE]\n\n",
+            _ => b"data: [DONE]\n\n",
+        })
+    }
+}
 
 struct Output {
     /// 上游回了完整 JSON（没按 stream 出帧）：收完后包成一帧再补 [DONE]。
@@ -15,6 +170,7 @@ struct Output {
     buffer: Vec<u8>,
     started: bool,
     done: bool,
+    sse: SseTracker,
 }
 
 fn first_event_error(buffer: &[u8]) -> Option<Error> {
@@ -51,6 +207,7 @@ impl Output {
             return Ok(());
         }
         if self.started {
+            self.sse.feed(bytes);
             return sdk::stream_bytes(bytes);
         }
         self.buffer.extend_from_slice(bytes);
@@ -73,6 +230,7 @@ impl Output {
         self.started = true;
         let buffer = std::mem::take(&mut self.buffer);
         if !buffer.is_empty() {
+            self.sse.feed(&buffer);
             sdk::stream_bytes(&buffer)?;
         }
         Ok(())
@@ -100,6 +258,10 @@ impl Output {
                 return Err(Error::http(502, "蚂蚁数科 MaaS 未返回任何内容"));
             }
             self.start()?;
+        }
+        self.sse.finish();
+        if let Some(frame) = self.sse.synthetic_done() {
+            sdk::stream_bytes(frame)?;
         }
         self.done = true;
         Ok(())
@@ -156,6 +318,7 @@ pub fn forward(params: &Value) -> Result<()> {
         buffer: Vec::new(),
         started: false,
         done: false,
+        sse: SseTracker::default(),
     };
     let result = (|| -> Result<()> {
         while let Some(bytes) = response.read()? {
@@ -176,4 +339,77 @@ pub fn forward(params: &Value) -> Result<()> {
         }
         error
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SseTracker;
+
+    #[test]
+    fn synthesizes_done_when_finish_seen_without_done_or_error() {
+        let mut sse = SseTracker::default();
+        sse.feed(b"data:{\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"role\":\"assistant\"},\"finish_reason\":\"length\"}]}\n\n");
+        sse.feed(b"data:{\"choices\":[],\"usage\":{\"total_tokens\":30}}\n\n");
+        sse.finish();
+        assert_eq!(sse.synthetic_done(), Some(b"data: [DONE]\n\n".as_slice()));
+    }
+
+    #[test]
+    fn handles_split_chunks_and_crlf_and_missing_trailing_newlines() {
+        let part1 = b"data: {\"choices\":[{\"finish_rea";
+        let part2 = b"son\":\"stop\",\"index\":0,\"delta\":{}}]}\r";
+        let part3 = b"\n\r\ndata: {\"choices\":[],\"usage\":{\"total_tokens\":5}}\n";
+        let mut sse = SseTracker::default();
+        sse.feed(part1);
+        sse.feed(part2);
+        sse.feed(part3);
+        sse.finish();
+        assert_eq!(sse.synthetic_done(), Some(b"\ndata: [DONE]\n\n".as_slice()));
+
+        let mut no_nl = SseTracker::default();
+        no_nl.feed(b"data: {\"choices\":[{\"finish_reason\":\"stop\"}]}");
+        no_nl.finish();
+        assert_eq!(no_nl.synthetic_done(), Some(b"\n\ndata: [DONE]\n\n".as_slice()));
+    }
+
+    #[test]
+    fn does_not_synthesize_when_done_present_truncated_or_errored() {
+        let mut with_done = SseTracker::default();
+        with_done.feed(b"data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n");
+        with_done.finish();
+        assert_eq!(with_done.synthetic_done(), None);
+
+        let mut truncated = SseTracker::default();
+        truncated.feed(b"data: {\"choices\":[{\"delta\":{\"content\":\"hi finish_reason stop\"}}]}\n\n");
+        truncated.finish();
+        assert_eq!(truncated.synthetic_done(), None);
+
+        let mut null_finish = SseTracker::default();
+        null_finish.feed(b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\n");
+        null_finish.finish();
+        assert_eq!(null_finish.synthetic_done(), None);
+
+        let mut errored_after_finish = SseTracker::default();
+        errored_after_finish.feed(b"data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\n");
+        errored_after_finish.feed(b"data: {\"error\":{\"message\":\"upstream abort\"}}\n\n");
+        errored_after_finish.finish();
+        assert_eq!(errored_after_finish.synthetic_done(), None);
+
+        let mut event_error = SseTracker::default();
+        event_error.feed(b"data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\n");
+        event_error.feed(b"event: error\ndata: {\"message\":\"boom\"}\n\n");
+        event_error.finish();
+        assert_eq!(event_error.synthetic_done(), None);
+    }
+
+    #[test]
+    fn does_not_false_positive_on_finish_reason_inside_content() {
+        let mut sse = SseTracker::default();
+        sse.feed(
+            br#"data: {"choices":[{"delta":{"content":"\"finish_reason\":\"stop\""}}]}"#,
+        );
+        sse.feed(b"\n\n");
+        sse.finish();
+        assert_eq!(sse.synthetic_done(), None);
+    }
 }
