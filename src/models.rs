@@ -14,7 +14,7 @@ const TIMEOUT_MS: u64 = 15_000;
 /// OpenAI 兼容模型列表端点（与 Anthropic 兼容的 `/v1/models` 不同，在 `/compatible-mode/v1` 下）。
 const COMPAT_BASE: &str = "https://maas-api.antdigital.com/compatible-mode/v1";
 
-/// 按 ID 剔除非对话模型：图像、视频、语音、向量与重排序。
+/// 按 ID 剔除非对话模型：图像、视频、语音、向量、重排序、决策与医疗安全护栏。
 const NON_CHAT: &[&str] = &[
     "image",
     "video",
@@ -30,6 +30,8 @@ const NON_CHAT: &[&str] = &[
     "happywan",
     "-h3",
     "h3-",
+    "decision",
+    "medguard",
 ];
 
 pub fn is_chat_model(id: &str) -> bool {
@@ -252,7 +254,9 @@ mod tests {
         for id in [
             "ling-3.2-air",
             "qwen3-vl-plus",
-            "lingdt-decision-vl-1.0-4b",
+            "lingdt-3.0-flash",
+            "lingsante-3.1-air-vl",
+            "lingsante-3.1-flash",
             "kimi-k2.7-code",
         ] {
             assert!(is_chat_model(id), "{id} should be a chat model");
@@ -268,6 +272,11 @@ mod tests {
             "qwen3-asr-flash",
             "text-embedding-v4",
             "qwen3-rerank",
+            "lingdt-decision-1.0",
+            "lingdt-decision-1.1-4b",
+            "lingdt-decision-1.1-27b",
+            "lingdt-decision-vl-1.0-4b",
+            "lingsante-medguard-4b",
         ] {
             assert!(!is_chat_model(id), "{id} should be filtered");
         }

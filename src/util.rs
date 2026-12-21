@@ -41,6 +41,7 @@ pub fn number(value: &Value) -> Option<f64> {
 
 fn detail(body: &Value) -> String {
     for candidate in [
+        body,
         &body["error"]["message"],
         &body["message"],
         &body["msg"],
@@ -59,6 +60,40 @@ fn detail(body: &Value) -> String {
     String::new()
 }
 
+fn error_message(status: u16, body: &Value) -> String {
+    let message = detail(body);
+    if message.is_empty() {
+        format!("蚂蚁数科 MaaS 接口 HTTP {status}")
+    } else {
+        message.chars().take(300).collect()
+    }
+}
+
+fn upstream_code(body: &Value) -> Option<i64> {
+    body["upstreamCode"]
+        .as_i64()
+        .or_else(|| body["upstream_code"].as_i64())
+        .or_else(|| body["error"]["code"].as_i64())
+        .or_else(|| body["code"].as_i64())
+        .or_else(|| {
+            body["error"]["code"]
+                .as_str()
+                .and_then(|raw| raw.trim().parse::<i64>().ok())
+        })
+        .or_else(|| {
+            body["code"]
+                .as_str()
+                .and_then(|raw| raw.trim().parse::<i64>().ok())
+        })
+}
+
+fn reset_at(body: &Value) -> Option<i64> {
+    body["resetAt"]
+        .as_i64()
+        .or_else(|| body["reset_at"].as_i64())
+        .filter(|value| *value > 0 && *value <= (1_i64 << 53) - 1)
+}
+
 /// 上游业务码：OpenAI 风格优先 `error.code`，Anthropic 风格只有 `error.type`；顶层 `code` 兜底。
 fn error_code(body: &Value) -> String {
     body["error"]["code"]
@@ -71,25 +106,13 @@ fn error_code(body: &Value) -> String {
 }
 
 pub fn http_error(status: u16, body: &Value) -> Error {
-    let message = detail(body);
-    let message = if message.is_empty() {
-        format!("蚂蚁数科 MaaS 接口 HTTP {status}")
-    } else {
-        message.chars().take(300).collect()
-    };
+    let message = error_message(status, body);
     let code = error_code(body);
     let mut error = Error::http(status, message);
     if !code.is_empty() {
         error.code = Some(code);
     }
-    error.upstream_code = body["error"]["code"]
-        .as_i64()
-        .or_else(|| body["code"].as_i64())
-        .or_else(|| {
-            body["error"]["code"]
-                .as_str()
-                .and_then(|raw| raw.trim().parse::<i64>().ok())
-        });
+    error.upstream_code = upstream_code(body);
     error
 }
 
@@ -151,9 +174,25 @@ pub fn stream_status(value: &Value) -> u16 {
 }
 
 fn is_quota(haystack: &str) -> bool {
-    ["insufficient", "quota", "balance", "credit"]
-        .iter()
-        .any(|word| haystack.contains(word))
+    [
+        "quota",
+        "balance",
+        "credit",
+        "insufficient_funds",
+        "insufficient funds",
+    ]
+    .iter()
+    .any(|word| haystack.contains(word))
+}
+
+fn is_content_blocked(haystack: &str) -> bool {
+    [
+        "blocked by security policy",
+        "unapproved channel",
+        "illegal api invocation",
+    ]
+    .iter()
+    .any(|pattern| haystack.contains(pattern))
 }
 
 fn is_rate_limit(haystack: &str) -> bool {
@@ -183,22 +222,58 @@ fn is_auth(haystack: &str) -> bool {
     .any(|word| haystack.contains(word))
 }
 
-/// 宿主 classify RPC：kind 取宿主封闭集合（与 longcat 插件一致）。
+/// 宿主 classify RPC：严格返回 `agent2api_provider_protocol::ErrorClass` 封闭四档契约
+/// （`quota_limited` / `token_expired` / `content_blocked` / `fatal`）。
 pub fn classify(status: u16, body: &Value) -> Value {
-    let haystack = format!("{} {}", detail(body), error_code(body)).to_ascii_lowercase();
-    let quota = status == 402 || is_quota(&haystack);
-    let (kind, retryable) = if quota {
-        ("quota", false)
-    } else if status == 429 || (status == 200 && is_rate_limit(&haystack)) {
-        ("rate_limit", true)
-    } else if status == 401 || status == 403 || (status == 200 && is_auth(&haystack)) {
-        ("auth", false)
-    } else if status >= 500 || status == 408 {
-        ("transient", true)
-    } else {
-        ("upstream", false)
-    };
-    json!({ "kind": kind, "status": status, "retryable": retryable })
+    let raw = detail(body);
+    let message = error_message(status, body);
+    let upstream_code = upstream_code(body);
+    let haystack = format!("{raw} {}", error_code(body)).to_ascii_lowercase();
+    if status == 402 {
+        return json!({
+            "kind": "quota_limited",
+            "reset_at": reset_at(body),
+            "message": message,
+            "upstream_code": upstream_code,
+            "status": 402,
+        });
+    }
+    if status == 401 || status == 403 || (status == 200 && is_auth(&haystack)) {
+        return json!({
+            "kind": "token_expired",
+            "message": message,
+        });
+    }
+    let quota = is_quota(&haystack);
+    let rate_limit = status == 429 || (status == 200 && is_rate_limit(&haystack));
+    if quota || rate_limit {
+        let mapped_status = if status == 200 {
+            if quota { 402 } else { 429 }
+        } else {
+            status
+        };
+        return json!({
+            "kind": "quota_limited",
+            "reset_at": reset_at(body),
+            "message": message,
+            "upstream_code": upstream_code,
+            "status": mapped_status,
+        });
+    }
+    if status >= 400 && is_content_blocked(&haystack) {
+        return json!({
+            "kind": "content_blocked",
+            "status": status,
+            "message": message,
+            "upstream_code": upstream_code,
+        });
+    }
+    json!({
+        "kind": "fatal",
+        "status": status,
+        "message": message,
+        "upstream_code": upstream_code,
+    })
 }
 
 pub fn error_event(error: &Error) -> Value {
@@ -213,46 +288,134 @@ mod tests {
 
     #[test]
     fn classify_openai_style_errors() {
-        assert_eq!(
-            classify(
-                401,
-                &json!({ "error": { "message": "Invalid API key", "type": "invalid_request_error", "code": "invalid_api_key" } })
-            )["kind"],
-            "auth"
+        let auth = classify(
+            401,
+            &json!({ "error": { "message": "Invalid API key", "type": "invalid_request_error", "code": "invalid_api_key" } }),
         );
+        assert_eq!(auth, json!({ "kind": "token_expired", "message": "Invalid API key" }));
         assert_eq!(
             classify(
                 403,
                 &json!({ "error": { "type": "invalid_request_error", "code": "api_key_not_available" } })
             )["kind"],
-            "auth"
+            "token_expired"
         );
         assert_eq!(
             classify(
-                429,
-                &json!({ "error": { "message": "rate limit exceeded", "type": "rate_limit" } })
+                403,
+                &json!({ "error": { "message": "Insufficient permissions", "code": "forbidden" } })
             )["kind"],
-            "rate_limit"
+            "token_expired"
+        );
+        let rate = classify(
+            429,
+            &json!({ "error": { "message": "rate limit exceeded", "type": "rate_limit" }, "resetAt": 1797833999000_i64 }),
         );
         assert_eq!(
-            classify(429, &json!({ "error": { "message": "slow down" } }))["retryable"],
-            true
+            rate,
+            json!({
+                "kind": "quota_limited",
+                "reset_at": 1797833999000_i64,
+                "message": "rate limit exceeded",
+                "upstream_code": null,
+                "status": 429,
+            })
         );
         assert_eq!(
-            classify(
-                400,
-                &json!({ "error": { "message": "bad param", "code": "invalid_request_error" } })
-            )["kind"],
-            "upstream"
+            classify(429, &json!({ "error": { "message": "slow down" } }))["status"],
+            429
+        );
+        let bad = classify(
+            400,
+            &json!({ "error": { "message": "bad param", "code": "invalid_request_error" } }),
         );
         assert_eq!(
-            classify(
-                500,
-                &json!({ "error": { "message": "Internal server error", "code": "internal_error" } })
-            )["kind"],
-            "transient"
+            bad,
+            json!({
+                "kind": "fatal",
+                "status": 400,
+                "message": "bad param",
+                "upstream_code": null,
+            })
         );
-        assert_eq!(classify(402, &json!({}))["kind"], "quota");
+        let server = classify(
+            500,
+            &json!({ "error": { "message": "Internal server error", "code": "internal_error" } }),
+        );
+        assert_eq!(
+            server,
+            json!({
+                "kind": "fatal",
+                "status": 500,
+                "message": "Internal server error",
+                "upstream_code": null,
+            })
+        );
+        let quota = classify(402, &json!({}));
+        assert_eq!(
+            quota,
+            json!({
+                "kind": "quota_limited",
+                "reset_at": null,
+                "message": "蚂蚁数科 MaaS 接口 HTTP 402",
+                "upstream_code": null,
+                "status": 402,
+            })
+        );
+        let blocked = classify(
+            400,
+            &json!({ "error": { "message": "Blocked by security policy" } }),
+        );
+        assert_eq!(
+            blocked,
+            json!({
+                "kind": "content_blocked",
+                "status": 400,
+                "message": "Blocked by security policy",
+                "upstream_code": null,
+            })
+        );
+        let busy = classify(
+            509,
+            &json!({ "error": { "message": "resource busy", "code": "resource_busy" } }),
+        );
+        assert_eq!(
+            busy,
+            json!({
+                "kind": "fatal",
+                "status": 509,
+                "message": "resource busy",
+                "upstream_code": null,
+            })
+        );
+        let plain = classify(502, &json!("Bad Gateway"));
+        assert_eq!(
+            plain,
+            json!({
+                "kind": "fatal",
+                "status": 502,
+                "message": "Bad Gateway",
+                "upstream_code": null,
+            })
+        );
+        let stream_meta = classify(
+            429,
+            &json!({ "message": "rate limited", "upstreamCode": 1005, "resetAt": 1797833999000_i64 }),
+        );
+        assert_eq!(stream_meta["upstream_code"], 1005);
+        assert_eq!(stream_meta["reset_at"], 1797833999000_i64);
+        assert_eq!(
+            classify(200, &json!({ "error": { "message": "rate limit exceeded" } }))["status"],
+            429
+        );
+        assert_eq!(
+            classify(200, &json!({ "error": { "message": "insufficient credits" } }))["status"],
+            402
+        );
+        assert_eq!(
+            classify(200, &json!({ "error": { "message": "Invalid API key" } }))["kind"],
+            "token_expired"
+        );
     }
 
     #[test]
@@ -262,21 +425,21 @@ mod tests {
                 401,
                 &json!({ "type": "error", "error": { "type": "authentication_error", "message": "Invalid API key" } })
             )["kind"],
-            "auth"
+            "token_expired"
         );
         assert_eq!(
             classify(
                 403,
                 &json!({ "type": "error", "error": { "type": "permission_error", "message": "disabled" } })
             )["kind"],
-            "auth"
+            "token_expired"
         );
         assert_eq!(
             classify(
                 500,
                 &json!({ "type": "error", "error": { "type": "api_error", "message": "boom" } })
             )["kind"],
-            "transient"
+            "fatal"
         );
         // Anthropic 风格的 429 若文案含 rate limit，也应判限流。
         assert_eq!(
@@ -284,7 +447,7 @@ mod tests {
                 429,
                 &json!({ "type": "error", "error": { "type": "rate_limit_error", "message": "Too many requests" } })
             )["kind"],
-            "rate_limit"
+            "quota_limited"
         );
     }
 

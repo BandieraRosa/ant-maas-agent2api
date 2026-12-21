@@ -1,11 +1,11 @@
 ## 核心更新
 
-1. 新增：额度查询（可选）—— 在账号里补填 maas.antdigital.com 的**控制台 Cookie** 后，插件读取 Token Plan for Agent 的 Credits 总额 / 剩余 / 已用与生效套餐，网关与 DSH 额度圆环因此能显示比例；没有生效 Credits 套餐时回落到按量付费账户余额（CNY，无总量）。
-2. 修复：未填 Cookie 或 Cookie 失效时如实说明「读不到额度」，不把余额当作 0；Cookie 失效只影响额度，对话照常。
+1. 修复：`classify` RPC 改按宿主 `ErrorClass` 封闭四档契约（`quota_limited` / `token_expired` / `content_blocked` / `fatal`）返回，并补全 `message`、`upstream_code`、`reset_at` 字段。此前返回的 `quota` / `rate_limit` / `auth` / `transient` / `upstream` 无法被宿主解析，会导致上游错误原文丢失且额度/限流错误不触发账号冷却轮换。
+2. 修复：模型目录 `NON_CHAT` 过滤规则补入 `decision` 与 `medguard`，移出 5 个非对话模型（`lingdt-decision-1.0`、`lingdt-decision-1.1-4b`、`lingdt-decision-1.1-27b`、`lingdt-decision-vl-1.0-4b`、`lingsante-medguard-4b`）；同系 `lingdt-3.0-flash` 与 `lingsante-3.1-*` 不受影响。
 
 ## 其他更新
 
-1. 更新：登录表单增加可选的「控制台 Cookie」字段（只存账号 secret，只发往 `https://maas.antdigital.com`）；`wasm.json` 网络白名单新增 `https://maas.antdigital.com`。
-2. 更新：Cookie 校验走 `/onexapi/common/spi/userInfo`，失效（HTTP 403 / errorCode 10002）时提示重新登录；额度接口是未文档化的控制台登录态接口，已在 README 如实说明。
-3. 更新：新增 10 项单测（额度结构、Cookie 清洗、错误码映射、租户标识校验等），共 26 项。
-4. 版本：0.1.0 → 0.2.0
+1. 修复：`detail()` 兼容宿主传入的纯字符串非 JSON 错误体；`upstream_code()` 兼容 `upstreamCode` / `upstream_code` / 数字字符串 `code`；`reset_at()` 仅透传合法毫秒时间戳。
+2. 修复：收紧额度关键词判定（避免 `403 Insufficient permissions` 或参数不足被误判为额度错误），并补齐三条内容策略拦截文案的 `content_blocked` 判定与 `200` 流式错误帧归类。
+3. 更新：README 错误分类与过滤说明同步；单测覆盖四档契约与非对话模型过滤。
+4. 版本：0.2.0 → 0.2.1
